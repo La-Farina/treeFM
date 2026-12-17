@@ -8,7 +8,6 @@ Reconstructed illustrations of the interface using sample files; not live applic
 
 ![Filesystem tree](docs/screenshots/tree.png)
 
-![Image preview](docs/screenshots/preview.png)
 
 ![Trash browser](docs/screenshots/trash.png)
 
