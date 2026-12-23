@@ -28,6 +28,21 @@ const NOFOLLOW:usize=0x8000;
 #[cfg(target_arch="x86_64")]
 const NOFOLLOW:usize=0x20000;
 
+// TREEFM_V020_ACTION_KEYS: Linux syscalls used by Enter/d/D actions.
+const ACTION_AT_FDCWD:usize=(-100isize) as usize;
+#[cfg(target_arch="aarch64")]
+const ACTION_RENAMEAT2:usize=276;
+#[cfg(target_arch="x86_64")]
+const ACTION_RENAMEAT2:usize=316;
+#[cfg(target_arch="aarch64")]
+const ACTION_MKDIRAT:usize=34;
+#[cfg(target_arch="x86_64")]
+const ACTION_MKDIRAT:usize=258;
+#[cfg(target_arch="aarch64")]
+const ACTION_UNLINKAT:usize=35;
+#[cfg(target_arch="x86_64")]
+const ACTION_UNLINKAT:usize=263;
+
 #[no_mangle]
 unsafe extern "C" fn memset(
     dst:*mut core::ffi::c_void,
@@ -531,11 +546,308 @@ fn trash_path(
 }
 
 
+fn action_set_status(t:&mut Tree,message:&[u8]) {
+    let n=message.len().min(t.status.len());
+    t.status[..n].copy_from_slice(&message[..n]);
+    t.status_len=n;
+}
+
+fn action_mkdirs(path:&[u8]) {
+    let len=path.iter().position(|&c|c==0).unwrap_or(path.len());
+    if len==0 || len>=4095 {return}
+    let mut p=[0u8;4096];
+    p[..len].copy_from_slice(&path[..len]);
+    p[len]=0;
+
+    for i in 1..=len {
+        if i==len || p[i]==b'/' {
+            let saved=p[i];
+            p[i]=0;
+            unsafe {sc(ACTION_MKDIRAT,ACTION_AT_FDCWD,p.as_ptr() as usize,0o700,0,0);}
+            p[i]=saved;
+        }
+    }
+}
+
+fn action_unlink(path:&[u8],flags:usize)->isize {
+    unsafe {sc(ACTION_UNLINKAT,ACTION_AT_FDCWD,path.as_ptr() as usize,flags,0,0)}
+}
+
+fn action_write_all(fd:isize,data:&[u8])->bool {
+    let mut i=0usize;
+    while i<data.len() {
+        let n=call(1,fd as usize,data[i..].as_ptr() as usize,data.len()-i);
+        if n == -4 {continue}
+        if n<=0 {return false}
+        i+=n as usize;
+    }
+    true
+}
+
+fn action_write_trash_info(
+    info:&[u8],
+    source:&[u8],
+    source_len:usize,
+    home:&[u8],
+    home_len:usize
+)->isize {
+    // Reserve the .trashinfo name atomically so concurrent moves cannot overwrite it.
+    let fd=unsafe {
+        sc(N[2],ACTION_AT_FDCWD,info.as_ptr() as usize,
+            1|0x40|0x80|0x80000,0o600,0)
+    };
+    if fd<0 {return fd}
+
+    let mut data=[0u8;16384];
+    let header=b"[Trash Info]\nPath=";
+    let mut n=header.len();
+    data[..n].copy_from_slice(header);
+
+    // Home-trash entries use a path relative to $HOME; other entries use an absolute path.
+    let (path,path_len)=if source_len>home_len
+        && source[..home_len]==home[..home_len]
+        && source[home_len]==b'/' {
+        (&source[home_len+1..source_len],source_len-home_len-1)
+    }else{
+        (&source[..source_len],source_len)
+    };
+
+    let hex=b"0123456789ABCDEF";
+    for &c in &path[..path_len] {
+        let safe=c.is_ascii_alphanumeric() || matches!(c,b'/'|b'-'|b'_'|b'.'|b'~');
+        if safe {
+            if n>=data.len() {call(3,fd as usize,0,0);action_unlink(info,0);return -5}
+            data[n]=c;
+            n+=1;
+        }else{
+            if n+3>data.len() {call(3,fd as usize,0,0);action_unlink(info,0);return -5}
+            data[n]=b'%';
+            data[n+1]=hex[(c>>4) as usize];
+            data[n+2]=hex[(c&15) as usize];
+            n+=3;
+        }
+    }
+    if n>=data.len() {call(3,fd as usize,0,0);action_unlink(info,0);return -5}
+    data[n]=b'\n';
+    n+=1;
+
+    let ok=action_write_all(fd,&data[..n]);
+    call(3,fd as usize,0,0);
+    if !ok {action_unlink(info,0);return -5;}
+    0
+}
+
+fn action_is_in_trash(path:&[u8],len:usize,trash:&[u8],trash_len:usize)->bool {
+    len>=trash_len
+        && path[..trash_len]==trash[..trash_len]
+        && (len==trash_len || path[trash_len]==b'/')
+}
+
+fn action_remove_trash_info(
+    trash:&[u8],trash_len:usize,
+    source:&[u8],source_len:usize
+) {
+    if !action_is_in_trash(source,source_len,trash,trash_len)
+        || source_len<=trash_len+1 {
+        return
+    }
+    let relative=&source[trash_len+1..source_len];
+    // Only top-level Trash entries have their own .trashinfo record.
+    if relative.contains(&b'/') {return}
+
+    let prefix_len=trash_len.saturating_sub(5);
+    let mut info=[0u8;4096];
+    let suffix=b".trashinfo";
+    let info_len=prefix_len+4+1+relative.len()+suffix.len();
+    if info_len+1>info.len() {return}
+    info[..prefix_len].copy_from_slice(&trash[..prefix_len]);
+    info[prefix_len..prefix_len+4].copy_from_slice(b"info");
+    info[prefix_len+4]=b'/';
+    let base_start=prefix_len+5;
+    info[base_start..base_start+relative.len()].copy_from_slice(relative);
+    info[base_start+relative.len()..info_len].copy_from_slice(suffix);
+    info[info_len]=0;
+    action_unlink(&info[..info_len+1],0);
+}
+
+fn action_move_to_trash(
+    home:&[u8],home_len:usize,
+    trash:&[u8],trash_len:usize,
+    source:&[u8],source_len:usize
+)->bool {
+    if source_len<=1 || trash_len<5
+        || action_is_in_trash(source,source_len,trash,trash_len) {
+        return false
+    }
+
+    let base_start=source[..source_len].iter()
+        .rposition(|&c|c==b'/').map(|i|i+1).unwrap_or(0);
+    if base_start>=source_len {return false}
+    let base=&source[base_start..source_len];
+    // Keep room for collision suffixes while respecting NAME_MAX.
+    if base.is_empty() || base.len()>220 {return false}
+
+    let mut info_dir=[0u8;4096];
+    let prefix_len=trash_len-5; // Remove "files" but retain the preceding slash.
+    if prefix_len+5>=info_dir.len() {return false}
+    info_dir[..prefix_len].copy_from_slice(&trash[..prefix_len]);
+    info_dir[prefix_len..prefix_len+4].copy_from_slice(b"info");
+    let info_dir_len=prefix_len+4;
+    info_dir[info_dir_len]=0;
+
+    action_mkdirs(trash);
+    action_mkdirs(&info_dir[..info_dir_len+1]);
+
+    for attempt in 0..10000usize {
+        let mut name=[0u8;256];
+        name[..base.len()].copy_from_slice(base);
+        let mut name_len=base.len();
+        if attempt>0 {
+            name[name_len]=b'.';
+            name_len+=1;
+            name_len+=decimal(attempt,&mut name[name_len..]);
+        }
+
+        let mut dest=[0u8;4096];
+        let dest_len=trash_len+1+name_len;
+        if dest_len+1>dest.len() {return false}
+        dest[..trash_len].copy_from_slice(&trash[..trash_len]);
+        dest[trash_len]=b'/';
+        dest[trash_len+1..dest_len].copy_from_slice(&name[..name_len]);
+        dest[dest_len]=0;
+
+        let suffix=b".trashinfo";
+        let info_len=info_dir_len+1+name_len+suffix.len();
+        if info_len+1>4096 {return false}
+        let mut info=[0u8;4096];
+        info[..info_dir_len].copy_from_slice(&info_dir[..info_dir_len]);
+        info[info_dir_len]=b'/';
+        info[info_dir_len+1..info_dir_len+1+name_len].copy_from_slice(&name[..name_len]);
+        info[info_dir_len+1+name_len..info_len].copy_from_slice(suffix);
+        info[info_len]=0;
+
+        let info_result=action_write_trash_info(
+            &info[..info_len+1],source,source_len,home,home_len
+        );
+        if info_result == -17 {continue}
+        if info_result < 0 {return false}
+
+        let moved=unsafe {
+            sc(ACTION_RENAMEAT2,ACTION_AT_FDCWD,source.as_ptr() as usize,
+                ACTION_AT_FDCWD,dest.as_ptr() as usize,1)
+        };
+        if moved==0 {return true}
+
+        action_unlink(&info[..info_len+1],0);
+        if moved == -17 {continue}
+        // EXDEV (cross-filesystem) and all other failures fail safely; no copy is attempted.
+        return false
+    }
+    false
+}
+
+fn action_remove_selected(path:&mut [u8;4096],len:usize)->bool {
+    if len<=1 || len>=4095 {return false}
+    let slash=path[..len].iter().rposition(|&c|c==b'/').unwrap_or(0);
+    let parent_len=if slash==0 {1}else{slash};
+    let mut parent=[0u8;4096];
+    parent[..parent_len].copy_from_slice(&path[..parent_len]);
+    parent[parent_len]=0;
+
+    let mut parent_stat=[0u8;256];
+    let mut target_stat=[0u8;256];
+    let parent_rc=unsafe {
+        sc(N[8],ACTION_AT_FDCWD,parent.as_ptr() as usize,
+            0,0x17ff,parent_stat.as_mut_ptr() as usize)
+    };
+    let target_rc=unsafe {
+        sc(N[8],ACTION_AT_FDCWD,path.as_ptr() as usize,
+            0x100,0x17ff,target_stat.as_mut_ptr() as usize)
+    };
+    if parent_rc<0 || target_rc<0 {return false}
+
+    let parent_mount=u64at(&parent_stat,144);
+    let target_mount=u64at(&target_stat,144);
+    // Refuse to empty a mountpoint itself; nested mounts are also blocked recursively.
+    if parent_mount!=0 && target_mount!=0 && parent_mount!=target_mount {
+        return false
+    }
+    action_remove_tree(path,len,0,target_mount)
+}
+
+fn action_remove_tree(
+    path:&mut [u8;4096],
+    len:usize,
+    depth:usize,
+    parent_mount:u64
+)->bool {
+    if len<=1 || len>=4095 || depth>40 {return false}
+
+    let mut st=[0u8;256];
+    let rc=unsafe {
+        sc(N[8],ACTION_AT_FDCWD,path.as_ptr() as usize,
+            0x100,0x17ff,st.as_mut_ptr() as usize)
+    };
+    if rc<0 {return false}
+
+    let mode=u16::from_ne_bytes([st[28],st[29]]);
+    let mount=u64at(&st,144);
+    if parent_mount!=0 && mount!=0 && parent_mount!=mount {return false}
+
+    // lstat/statx with AT_SYMLINK_NOFOLLOW makes symlinks unlink as links, never traverse them.
+    if mode&0xf000 != 0x4000 {
+        return action_unlink(&path[..len+1],0)==0
+    }
+
+    let fd=open(&path[..len+1],DIR|NOFOLLOW);
+    if fd<0 {return false}
+
+    let mut ok=true;
+    let mut buf=[0u8;4096];
+    loop {
+        let n=call(4,fd as usize,buf.as_mut_ptr() as usize,buf.len());
+        if n == -4 {continue}
+        if n<0 {ok=false;break}
+        if n==0 {break}
+
+        let end=n as usize;
+        let mut i=0usize;
+        while i+19<end {
+            let reclen=u16::from_ne_bytes([buf[i+16],buf[i+17]]) as usize;
+            if reclen<20 || i+reclen>end {ok=false;break}
+
+            let raw=&buf[i+19..i+reclen];
+            let name_len=raw.iter().position(|&c|c==0).unwrap_or(raw.len());
+            let name=&raw[..name_len];
+            if name!=b"." && name!=b".." {
+                let separator=if len>1 {1}else{0};
+                let child_len=len+separator+name_len;
+                if name_len==0 || child_len>=4095 {ok=false;break}
+                if separator==1 {path[len]=b'/'}
+                path[len+separator..child_len].copy_from_slice(name);
+                path[child_len]=0;
+                if !action_remove_tree(path,child_len,depth+1,mount) {
+                    ok=false;
+                    break
+                }
+                path[len]=0;
+            }
+            i+=reclen;
+        }
+        if !ok {break}
+    }
+
+    call(3,fd as usize,0,0);
+    if !ok {return false}
+    action_unlink(&path[..len+1],0x200)==0
+}
+
+
 struct Tree {
     target:[u8;4096],
     target_len:usize,
     target_index:usize,
-     expanded:[u64;128], selected:[u8;4096], plen:usize, typ:u8, count:usize, sel:usize, top:usize, h:usize, mid:usize, hidden:bool, query:[u8;128], qlen:usize, next:usize, first:usize }
+     expanded:[u64;128], selected:[u8;4096], marked:[u8;4096], marked_len:usize, status:[u8;128], status_len:usize, plen:usize, typ:u8, count:usize, sel:usize, top:usize, h:usize, mid:usize, hidden:bool, query:[u8;128], qlen:usize, next:usize, first:usize }
 fn expand_ancestors(t:&mut Tree,path:&[u8]) {
     for i in 1..=path.len() {
         if i==path.len() || path[i]==b'/' {
@@ -552,7 +864,7 @@ fn expand_ancestors(t:&mut Tree,path:&[u8]) {
 }
 
 fn hash(p:&[u8])->u64{let mut h=14695981039346656037u64;for &b in p{h=(h^b as u64).wrapping_mul(1099511628211)}h.max(1)}
-fn row(t:&mut Tree,p:&[u8],len:usize,name:&[u8],depth:usize,typ:u8){let i=t.count;t.count+=1;
+fn row(t:&mut Tree,p:&[u8],len:usize,name:&[u8],depth:usize,typ:u8){let i=t.count;t.count+=1;let marked=t.marked_len==len && len>0 && &t.marked[..len]==&p[..len];
 
     if t.target_len==len &&
         &t.target[..len]==&p[..len] &&
@@ -565,7 +877,7 @@ fn row(t:&mut Tree,p:&[u8],len:usize,name:&[u8],depth:usize,typ:u8){let i=t.coun
     out(file_color(name,typ,p));
     if i==t.sel {
         out(b"\x1b[48;2;48;48;48m\x1b[1m");
-    }let indent=(depth*2).min(t.mid.saturating_sub(5));for _ in 0..indent{out(b" ")}if typ==4{if depth==0||t.expanded.contains(&hash(&p[..len])){out(b"- ")}else{out(b"+ ")}}else{out(b"  ")}safe(name,t.mid.saturating_sub(indent+3));out(b"\x1b[0m");}}
+    }let indent=(depth*2).min(t.mid.saturating_sub(5));for _ in 0..indent{out(b" ")}if typ==4{if depth==0||t.expanded.contains(&hash(&p[..len])){out(b"- ")}else{out(b"+ ")}}else{out(b"  ")}if marked{out(YELLOW);out(b"* ");out(RESET)}else{out(b"  ")}safe(name,t.mid.saturating_sub(indent+5));out(b"\x1b[0m");}}
 fn walk(t:&mut Tree,p:&mut [u8],len:usize,depth:usize){if depth>24{return}let fd=open(p,DIR|NOFOLLOW);if fd<0{return}let mut buf=[0u8;512];loop{let n=call(4,fd as usize,buf.as_mut_ptr() as usize,buf.len());if n<=0{break}let mut i=0;while i+19<n as usize{let r=u16::from_ne_bytes([buf[i+16],buf[i+17]]) as usize;if r<20||i+r>n as usize{break}let s=&buf[i+19..i+r];let k=s.iter().position(|&x|x==0).unwrap_or(s.len());let s=&s[..k];if s!=b"."&&s!=b".."&&(t.hidden||s.first()!=Some(&b'.'))&&len+k+2<p.len(){let mut at=len;if len>1{p[at]=b'/';at+=1}p[at..at+k].copy_from_slice(s);let end=at+k;p[end]=0;let typ=buf[i+18];row(t,p,end,s,depth,typ);if typ==4&&t.expanded.contains(&hash(&p[..end])){walk(t,p,end,depth+1)}p[len]=0;}i+=r;}}call(3,fd as usize,0,0);}
 #[no_mangle]extern "C" fn run(stack:*const usize)->!{
  let env=unsafe{stack.add(*stack+2)};
@@ -593,7 +905,7 @@ fn walk(t:&mut Tree,p:&mut [u8],len:usize,depth:usize){if depth>24{return}let fd
     target:[0;4096],
     target_len:0,
     target_index:usize::MAX,
-    expanded:[0;128],selected:[0;4096],plen:0,typ:0,count:0,sel:0,top:0,h:0,mid:0,hidden:false,query:[0;128],qlen:0,next:usize::MAX,first:usize::MAX};let mut buf=[0u8;4096];
+    expanded:[0;128],selected:[0;4096],marked:[0;4096],marked_len:0,status:[0;128],status_len:0,plen:0,typ:0,count:0,sel:0,top:0,h:0,mid:0,hidden:false,query:[0;128],qlen:0,next:usize::MAX,first:usize::MAX};let mut buf=[0u8;4096];
     let mut searching=false;
 
     expand_ancestors(&mut t,&home[..home_len]);
@@ -668,7 +980,84 @@ fn walk(t:&mut Tree,p:&mut [u8],len:usize,depth:usize){if depth>24{return}let fd
  }
  if typ==8 && !image_active{let f=open(&path[..],0x800|NOFOLLOW);if f>=0{let n=call(0,f as usize,buf.as_mut_ptr() as usize,buf.len());call(3,f as usize,0,0);if n>0{let s=&buf[..n as usize];pos(5,mid+2);if s.contains(&0){out(YELLOW);out(b"Binary file");out(RESET)}else{for (j,line) in s.split(|&x|x==10).take(h.saturating_sub(5)).enumerate(){pos(j+5,mid+2);safe(line,w-mid-2);}}}}}else if typ==4{pos(5,mid+2);out(BLUE);out(b"Directory");out(RESET);}
 
- let mut k=0u8;if call(0,0,&mut k as *mut u8 as usize,1)<=0{break}match k{b'q'|3=>break,
+ if t.status_len>0 {
+     pos(h,1);
+     out(YELLOW);
+     safe(&t.status[..t.status_len],w);
+     out(RESET);
+ }
+ let mut k=0u8;
+ if call(0,0,&mut k as *mut u8 as usize,1)<=0{break}
+ t.status_len=0;
+ match k{
+    b'\r'|b'\n'=>{
+        if plen<=1 || path[..plen]==trash[..trash_len] {
+            action_set_status(&mut t,b"Cannot select root or Trash folder");
+        }else if t.marked_len==plen && t.marked[..plen]==path[..plen] {
+            t.marked_len=0;
+            action_set_status(&mut t,b"Selection cleared");
+        }else{
+            t.marked[..=plen].copy_from_slice(&path[..=plen]);
+            t.marked_len=plen;
+            action_set_status(&mut t,b"Selected for action");
+        }
+    },
+    b'd'=>{
+        if t.marked_len==0 {
+            action_set_status(&mut t,b"Press Enter to select an item first");
+        }else if action_is_in_trash(&t.marked,t.marked_len,&trash[..trash_len],trash_len) {
+            action_set_status(&mut t,b"Already in Trash; use D to delete permanently");
+        }else{
+            if image_active {qgsp_clear(env);image_active=false;}
+            let selected_len=t.marked_len;
+            let mut selected=[0u8;4096];
+            selected[..=selected_len].copy_from_slice(&t.marked[..=selected_len]);
+            if action_move_to_trash(
+                &home[..home_len],home_len,
+                &trash[..trash_len+1],trash_len,
+                &selected[..=selected_len],selected_len
+            ) {
+                t.marked_len=0;
+                action_set_status(&mut t,b"Moved selected item to Trash");
+            }else{
+                action_set_status(&mut t,b"Trash move failed (check permissions or filesystem)");
+            }
+        }
+    },
+    b'D'=>{
+        if t.marked_len==0 {
+            action_set_status(&mut t,b"Press Enter to select an item first");
+        }else if t.marked_len<=1 || t.marked[..t.marked_len]==trash[..trash_len] {
+            action_set_status(&mut t,b"Refusing to delete root or Trash folder");
+        }else{
+            if image_active {qgsp_clear(env);image_active=false;}
+            pos(h,1);
+            out(RED);
+            out(b"Permanently delete selected item? [y/N] ");
+            safe(&t.marked[..t.marked_len],w.saturating_sub(37));
+            out(RESET);
+            let mut answer=0u8;
+            let read=call(0,0,&mut answer as *mut u8 as usize,1);
+            if read>0 && (answer==b'y' || answer==b'Y') {
+                let selected_len=t.marked_len;
+                let mut selected=[0u8;4096];
+                selected[..=selected_len].copy_from_slice(&t.marked[..=selected_len]);
+                if action_remove_selected(&mut selected,selected_len) {
+                    action_remove_trash_info(
+                        &trash[..trash_len],trash_len,
+                        &selected[..=selected_len],selected_len
+                    );
+                    t.marked_len=0;
+                    action_set_status(&mut t,b"Deleted permanently");
+                }else{
+                    action_set_status(&mut t,b"Delete failed (permission denied or mounted filesystem)");
+                }
+            }else{
+                action_set_status(&mut t,b"Permanent deletion cancelled");
+            }
+        }
+    },
+    b'q'|3=>break,
     b't'=>{
         let key=hash(&trash[..trash_len]);
         if !t.expanded.contains(&key) {

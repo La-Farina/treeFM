@@ -17,7 +17,7 @@ Reconstructed illustrations of the interface using sample files; not live applic
 - Expandable filesystem tree, home and root navigation, filename search and hidden files.
 - File-type colors, metadata and text previews.
 - Native PNG/JPEG and looping GIF previews via QGSP.
-- Trash browsing (deletion and restoration not yet implemented).
+- Enter-based selection, XDG Trash moves, and confirmed permanent deletion.
 
 ## Performance
 
@@ -48,6 +48,9 @@ treefm
 |---|---|
 | j / k | Down / up |
 | h | Parent |
+| Enter | Select / deselect highlighted item for actions |
+| d | Move selected item to Trash |
+| D | Permanently delete selected item (press y to confirm) |
 | l / Space | Toggle directory |
 | ~ | Home |
 | Backslash | Root |
