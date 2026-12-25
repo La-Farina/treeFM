@@ -1,3 +1,9 @@
+# v0.2.2
+
+- Sorts directory entries alphabetically, case-insensitively, with a deterministic byte-order tie-break.
+- Applies sorting independently at each expanded directory level without heap allocation.
+- Preserves Enter selection, d-to-Trash, confirmed D permanent deletion, colors, navigation, and QGSP PNG/JPEG/animated-GIF previews.
+
 # v0.2.1
 
 - Enter selects or deselects the highlighted file or directory for follow-up actions.

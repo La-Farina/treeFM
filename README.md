@@ -18,6 +18,7 @@ Reconstructed illustrations of the interface using sample files; not live applic
 - File-type colors, metadata and text previews.
 - Native PNG/JPEG and looping GIF previews via QGSP.
 - Enter-based selection, XDG Trash moves, and confirmed permanent deletion.
+- Case-insensitive alphabetical ordering of files and directories at every expanded tree level.
 
 ## Performance
 

@@ -878,7 +878,101 @@ fn row(t:&mut Tree,p:&[u8],len:usize,name:&[u8],depth:usize,typ:u8){let i=t.coun
     if i==t.sel {
         out(b"\x1b[48;2;48;48;48m\x1b[1m");
     }let indent=(depth*2).min(t.mid.saturating_sub(5));for _ in 0..indent{out(b" ")}if typ==4{if depth==0||t.expanded.contains(&hash(&p[..len])){out(b"- ")}else{out(b"+ ")}}else{out(b"  ")}if marked{out(YELLOW);out(b"* ");out(RESET)}else{out(b"  ")}safe(name,t.mid.saturating_sub(indent+5));out(b"\x1b[0m");}}
-fn walk(t:&mut Tree,p:&mut [u8],len:usize,depth:usize){if depth>24{return}let fd=open(p,DIR|NOFOLLOW);if fd<0{return}let mut buf=[0u8;512];loop{let n=call(4,fd as usize,buf.as_mut_ptr() as usize,buf.len());if n<=0{break}let mut i=0;while i+19<n as usize{let r=u16::from_ne_bytes([buf[i+16],buf[i+17]]) as usize;if r<20||i+r>n as usize{break}let s=&buf[i+19..i+r];let k=s.iter().position(|&x|x==0).unwrap_or(s.len());let s=&s[..k];if s!=b"."&&s!=b".."&&(t.hidden||s.first()!=Some(&b'.'))&&len+k+2<p.len(){let mut at=len;if len>1{p[at]=b'/';at+=1}p[at..at+k].copy_from_slice(s);let end=at+k;p[end]=0;let typ=buf[i+18];row(t,p,end,s,depth,typ);if typ==4&&t.expanded.contains(&hash(&p[..end])){walk(t,p,end,depth+1)}p[len]=0;}i+=r;}}call(3,fd as usize,0,0);}
+// TREEFM_ALPHABETICAL_DIRECTORY_ORDER
+// Compare names case-insensitively first, then by original bytes for a stable order.
+fn treefm_name_cmp(a:&[u8],b:&[u8])->i32 {
+    let common=a.len().min(b.len());
+    for i in 0..common {
+        let x=a[i].to_ascii_lowercase();
+        let y=b[i].to_ascii_lowercase();
+        if x<y {return -1}
+        if x>y {return 1}
+    }
+    if a.len()<b.len() {return -1}
+    if a.len()>b.len() {return 1}
+    for i in 0..common {
+        if a[i]<b[i] {return -1}
+        if a[i]>b[i] {return 1}
+    }
+    0
+}
+
+// Linux getdents does not promise alphabetical order. Re-scan the directory
+// and emit the next smallest name each pass: complete sorting without heap
+// allocation or a fixed maximum number of entries.
+fn walk(t:&mut Tree,p:&mut [u8],len:usize,depth:usize) {
+    if depth>24 {return}
+    let fd=open(p,DIR|NOFOLLOW);
+    if fd<0 {return}
+
+    let mut last=[0u8;256];
+    let mut last_len=0usize;
+
+    loop {
+        if !seek(fd,0,0) {break}
+
+        let mut best=[0u8;256];
+        let mut best_len=0usize;
+        let mut best_type=0u8;
+        let mut found=false;
+        let mut buf=[0u8;512];
+
+        loop {
+            let n=call(4,fd as usize,buf.as_mut_ptr() as usize,buf.len());
+            if n == -4 {continue}
+            if n<=0 {break}
+
+            let end=n as usize;
+            let mut i=0usize;
+            while i+19<end {
+                let reclen=u16::from_ne_bytes([buf[i+16],buf[i+17]]) as usize;
+                if reclen<20 || i+reclen>end {break}
+
+                let raw=&buf[i+19..i+reclen];
+                let name_len=raw.iter().position(|&x|x==0).unwrap_or(raw.len());
+                let name=&raw[..name_len];
+
+                let separator=if len>1 {1}else{0};
+                let path_end=len+separator+name_len;
+                let eligible=name_len>0
+                    && name_len<=255
+                    && name!=b"."
+                    && name!=b".."
+                    && (t.hidden || name.first()!=Some(&b'.'))
+                    && path_end+1<p.len()
+                    && (last_len==0 || treefm_name_cmp(name,&last[..last_len])>0)
+                    && (!found || treefm_name_cmp(name,&best[..best_len])<0);
+
+                if eligible {
+                    best[..name_len].copy_from_slice(name);
+                    best_len=name_len;
+                    best_type=buf[i+18];
+                    found=true;
+                }
+                i+=reclen;
+            }
+        }
+
+        if !found {break}
+
+        let mut at=len;
+        if len>1 {p[at]=b'/';at+=1}
+        p[at..at+best_len].copy_from_slice(&best[..best_len]);
+        let path_end=at+best_len;
+        p[path_end]=0;
+
+        row(t,p,path_end,&best[..best_len],depth,best_type);
+        if best_type==4 && t.expanded.contains(&hash(&p[..path_end])) {
+            walk(t,p,path_end,depth+1);
+        }
+        p[len]=0;
+
+        last[..best_len].copy_from_slice(&best[..best_len]);
+        last_len=best_len;
+    }
+
+    call(3,fd as usize,0,0);
+}
 #[no_mangle]extern "C" fn run(stack:*const usize)->!{
  let env=unsafe{stack.add(*stack+2)};
  let mut image_active=false;
